@@ -2,9 +2,17 @@
 """
 بک‌تست استراتژی ایچیموکو + RSI + ATR (منطق signal_bot.py) با قابلیت تست پارامترها
 
+استراتژی‌ها (--strategy):
+    compare       مقایسه‌ی همه با هم (پیش‌فرض)
+    ichimoku      استراتژی فعلی ربات
+    ichimoku_ema  ایچیموکو + فقط در جهت EMA200
+    donchian      شکست کانال ۲۰ کندلی، خروج با شکست کانال ۱۰ کندلی مخالف (بدون حد سود)
+    pullback      پولبک به EMA50 در جهت روند (EMA50 بالای EMA200)
+
 مثال:
     python backtest.py --symbols BTCUSDT ETHUSDT --days 730
-    python backtest.py --sl 1.5 --tp 3 --tf 240
+    python backtest.py --strategy donchian --tf D --days 1500
+    python backtest.py --strategy ichimoku --sl 1.5 --tp 3
     python backtest.py --tf D --days 1500            (کندل روزانه)
     python backtest.py --grid                        (امتحان همه‌ی ترکیب‌های SL/TP)
     python backtest.py --csv-dir ./data              (فایل‌های SYMBOL.csv)
@@ -104,15 +112,44 @@ def add_indicators(df):
     c26 = c.shift(KIJUN)
     buy = (df["tenkan"] > df["kijun"]) & (c > top) & (c > c26) & (df["rsi"] > RSI_BUY)
     sell = (df["tenkan"] < df["kijun"]) & (c < bot) & (c < c26) & (df["rsi"] < RSI_SELL)
-    df["sig"] = np.where(buy, 1, np.where(sell, -1, 0))
+    ich = np.where(buy, 1, np.where(sell, -1, 0))
+    df["sig_ichimoku"] = ich
+
+    df["ema50"] = c.ewm(span=50, adjust=False).mean()
+    df["ema200"] = c.ewm(span=200, adjust=False).mean()
+    up, dn = c > df["ema200"], c < df["ema200"]
+    df["sig_ichimoku_ema"] = np.where((ich == 1) & up, 1, np.where((ich == -1) & dn, -1, 0))
+
+    hh20, ll20 = h.rolling(20).max().shift(1), l.rolling(20).min().shift(1)
+    hh10, ll10 = h.rolling(10).max().shift(1), l.rolling(10).min().shift(1)
+    df["sig_donchian"] = np.where(c > hh20, 1, np.where(c < ll20, -1, 0))
+    df["xl"] = (c < ll10).astype(int)   # خروج لانگ
+    df["xs"] = (c > hh10).astype(int)   # خروج شورت
+
+    trend_up = (df["ema50"] > df["ema200"]) & (c > df["ema200"])
+    trend_dn = (df["ema50"] < df["ema200"]) & (c < df["ema200"])
+    pb_long = trend_up & (l <= df["ema50"]) & (c > df["ema50"])
+    pb_short = trend_dn & (h >= df["ema50"]) & (c < df["ema50"])
+    df["sig_pullback"] = np.where(pb_long, 1, np.where(pb_short, -1, 0))
     return df
 
 
+# sl/tp بر حسب ضریب ATR ؛ tp=None یعنی بدون حد سود ؛ chan=خروج با شکست کانال ۱۰ کندلی
+STRATS = {
+    "ichimoku":     dict(sl=1.0, tp=2.0,  chan=False, hold=100),
+    "ichimoku_ema": dict(sl=1.0, tp=2.0,  chan=False, hold=100),
+    "donchian":     dict(sl=2.0, tp=None, chan=True,  hold=300),
+    "pullback":     dict(sl=1.5, tp=3.0,  chan=False, hold=100),
+}
+
+
 # ---------- شبیه‌سازی ----------
-def simulate(df, symbol, tp_mult, sl_mult, fee, slip, max_hold):
+def simulate(df, symbol, strat, tp_mult, sl_mult, fee, slip, max_hold):
+    chan = STRATS[strat]["chan"]
     idx = df.index
-    sig = df["sig"].to_numpy()
+    sig = df[f"sig_{strat}"].to_numpy()
     close, high, low, atr = (df[k].to_numpy() for k in ("close", "high", "low", "atr"))
+    xl, xs = df["xl"].to_numpy(), df["xs"].to_numpy()
     n = len(df)
     trades, busy_until = [], -1
     for i in range(1, n - 1):
@@ -120,22 +157,24 @@ def simulate(df, symbol, tp_mult, sl_mult, fee, slip, max_hold):
             continue  # فقط سیگنال تازه
         d = int(sig[i])
         entry = close[i]
-        tp = entry + d * tp_mult * atr[i]
+        tp = entry + d * tp_mult * atr[i] if tp_mult else None
         sl = entry - d * sl_mult * atr[i]
         last = min(i + max_hold, n - 1)
         exit_px, reason, j_exit = close[last], "time", last
         for j in range(i + 1, last + 1):
             hit_sl = low[j] <= sl if d == 1 else high[j] >= sl
-            hit_tp = high[j] >= tp if d == 1 else low[j] <= tp
             if hit_sl:  # اگر هر دو در یک کندل لمس شد، محافظه‌کارانه SL
                 exit_px, reason, j_exit = sl, "SL", j
                 break
-            if hit_tp:
+            if tp is not None and ((high[j] >= tp) if d == 1 else (low[j] <= tp)):
                 exit_px, reason, j_exit = tp, "TP", j
+                break
+            if chan and ((d == 1 and xl[j]) or (d == -1 and xs[j])):
+                exit_px, reason, j_exit = close[j], "channel", j
                 break
         net = d * (exit_px / entry - 1) - 2 * (fee + slip)
         trades.append({
-            "symbol": symbol, "side": "BUY" if d == 1 else "SELL",
+            "strategy": strat, "symbol": symbol, "side": "BUY" if d == 1 else "SELL",
             "entry_time": idx[i], "exit_time": idx[j_exit],
             "entry": entry, "exit": exit_px, "reason": reason,
             "net_pct": net * 100, "R": net / (sl_mult * atr[i] / entry),
@@ -177,10 +216,11 @@ def save_summary():
         f.write("\n".join(LOG))
 
 
-def run_combo(data, tp, sl, a):
+def run_combo(data, strat, tp, sl, a, hold=None):
+    hold = a.max_hold or hold or STRATS[strat]["hold"]
     out = []
     for s, df in data.items():
-        out += simulate(df, s, tp, sl, a.fee, a.slip, a.max_hold)
+        out += simulate(df, s, strat, tp, sl, a.fee, a.slip, hold)
     return pd.DataFrame(out)
 
 
@@ -190,12 +230,13 @@ def main():
     ap.add_argument("--days", type=int, default=730)
     ap.add_argument("--tf", default="240", help="240 (4h) / 60 / D (روزانه)")
     ap.add_argument("--csv-dir")
-    ap.add_argument("--tp", type=float, default=2.0, help="ضریب ATR برای حد سود")
-    ap.add_argument("--sl", type=float, default=1.0, help="ضریب ATR برای حد ضرر")
+    ap.add_argument("--strategy", default="compare", help="compare / " + " / ".join(STRATS))
+    ap.add_argument("--tp", type=float, default=None, help="ضریب ATR برای حد سود (پیش‌فرض هر استراتژی)")
+    ap.add_argument("--sl", type=float, default=None, help="ضریب ATR برای حد ضرر (پیش‌فرض هر استراتژی)")
     ap.add_argument("--fee", type=float, default=0.001)
     ap.add_argument("--slip", type=float, default=0.0005)
     ap.add_argument("--risk", type=float, default=0.01)
-    ap.add_argument("--max-hold", type=int, default=100)
+    ap.add_argument("--max-hold", type=int, default=None)
     ap.add_argument("--split", type=float, default=0.7)
     ap.add_argument("--grid", action="store_true", help="امتحان ترکیب‌های مختلف SL/TP")
     a = ap.parse_args()
@@ -232,15 +273,46 @@ def main():
     log(f"تایم‌فریم: {tf_res} | کارمزد هر طرف: {a.fee*100:.2f}% | اسلیپیج: {a.slip*100:.2f}%")
     log(f"آموزش تا {cut:%Y-%m-%d} | آزمایش (خارج از نمونه) بعد از آن")
 
-    # ----- اجرای پارامتر اصلی -----
-    t = run_combo(data, a.tp, a.sl, a)
+    # ----- مقایسه‌ی همه‌ی استراتژی‌ها -----
+    if a.strategy == "compare":
+        rows = []
+        for name, cfg in STRATS.items():
+            sl = a.sl if a.sl is not None else cfg["sl"]
+            tp = a.tp if a.tp is not None else cfg["tp"]
+            g = run_combo(data, name, tp, sl, a)
+            if g.empty:
+                continue
+            g.sort_values("entry_time").to_csv(f"trades_{name}.csv", index=False)
+            ma = metrics(g, a.risk)
+            mi = metrics(g[g.entry_time <= cut], a.risk)
+            mo = metrics(g[g.entry_time > cut], a.risk)
+            rows.append(dict(strategy=name, SL=sl, TP=tp if tp else "-", n=ma["n"],
+                             win=round(ma["win"], 1), R_all=round(ma["avgR"], 3),
+                             PF_all=round(ma["pf"], 2), R_is=round(mi["avgR"], 3),
+                             R_oos=round(mo["avgR"], 3), PF_oos=round(mo["pf"], 2),
+                             ret_oos=round(mo["ret"], 1), dd_oos=round(mo["dd"], 1)))
+        cdf = pd.DataFrame(rows).sort_values("R_oos", ascending=False)
+        cdf.to_csv("compare.csv", index=False)
+        log("\n######## مقایسه‌ی استراتژی‌ها (مرتب‌شده بر اساس R خارج از نمونه) ########")
+        log("R_is = میانگین R آموزش | R_oos = میانگین R آزمایش | PF_oos = profit factor آزمایش")
+        log(cdf.to_string(index=False))
+        log("\nمعیار: میانگین R خالص مثبت (بعد از کارمزد) هم در R_is هم در R_oos.")
+        save_summary()
+        return
+
+    # ----- اجرای یک استراتژی -----
+    name = a.strategy
+    cfg = STRATS[name]
+    sl = a.sl if a.sl is not None else cfg["sl"]
+    tp = a.tp if a.tp is not None else cfg["tp"]
+    t = run_combo(data, name, tp, sl, a)
     if t.empty:
         log("هیچ معامله‌ای ساخته نشد.")
         save_summary()
         return
     t = t.sort_values("entry_time")
     t.to_csv("trades.csv", index=False)
-    log(f"\n######## SL={a.sl} ATR | TP={a.tp} ATR ########")
+    log(f"\n######## {name} | SL={sl} ATR | TP={tp if tp else 'بدون'} ########")
     print_block(t, a.risk, "کل داده")
     print_block(t[t.entry_time <= cut], a.risk, "آموزش")
     print_block(t[t.entry_time > cut], a.risk, "آزمایش (خارج از نمونه)")
@@ -250,16 +322,17 @@ def main():
     # ----- جستجوی پارامتر -----
     if a.grid:
         rows = []
-        for sl in (1.0, 1.5, 2.0, 3.0):
-            for tp in (2.0, 3.0, 4.0, 6.0):
-                g = run_combo(data, tp, sl, a)
+        tps = (2.0, 3.0, 4.0, 6.0) if tp else (None,)
+        for sl_g in (1.0, 1.5, 2.0, 3.0):
+            for tp_g in tps:
+                g = run_combo(data, name, tp_g, sl_g, a)
                 if g.empty:
                     continue
                 m_all = metrics(g, a.risk)
                 m_is = metrics(g[g.entry_time <= cut], a.risk)
                 m_os = metrics(g[g.entry_time > cut], a.risk)
                 rows.append(dict(
-                    SL=sl, TP=tp, n=m_all["n"], win=round(m_all["win"], 1),
+                    SL=sl_g, TP=tp_g if tp_g else "-", n=m_all["n"], win=round(m_all["win"], 1),
                     R_all=round(m_all["avgR"], 3), PF_all=round(m_all["pf"], 2),
                     R_is=round(m_is["avgR"], 3), R_oos=round(m_os["avgR"], 3),
                     PF_oos=round(m_os["pf"], 2), ret_oos=round(m_os["ret"], 1),
@@ -267,7 +340,6 @@ def main():
         gdf = pd.DataFrame(rows).sort_values("R_oos", ascending=False)
         gdf.to_csv("grid.csv", index=False)
         log("\n######## جدول ترکیب‌های SL/TP (مرتب‌شده بر اساس R خارج از نمونه) ########")
-        log("R_is = میانگین R آموزش | R_oos = میانگین R آزمایش | PF_oos = profit factor آزمایش")
         log(gdf.to_string(index=False))
         good = gdf[(gdf.R_is > 0) & (gdf.R_oos > 0)]
         log(f"\nترکیب‌هایی که هم آموزش و هم آزمایش مثبت‌ان: {len(good)} از {len(gdf)}")
