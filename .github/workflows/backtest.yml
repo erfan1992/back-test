@@ -9,6 +9,24 @@ on:
       days:
         description: "History length in days"
         default: "730"
+      tf:
+        description: "Timeframe: 60, 240 or D"
+        default: "240"
+      sl:
+        description: "Stop loss (x ATR)"
+        default: "1"
+      tp:
+        description: "Take profit (x ATR)"
+        default: "2"
+      fee:
+        description: "Fee per side (0.001 = 0.1%)"
+        default: "0.001"
+      slip:
+        description: "Slippage per side"
+        default: "0.0005"
+      grid:
+        description: "Try many SL/TP combinations (true/false)"
+        default: "false"
 
 permissions:
   contents: write
@@ -16,7 +34,7 @@ permissions:
 jobs:
   backtest:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -24,7 +42,10 @@ jobs:
           python-version: "3.11"
       - run: pip install pandas numpy requests
       - name: Run backtest
-        run: python backtest.py --symbols ${{ github.event.inputs.symbols }} --days ${{ github.event.inputs.days }}
+        run: |
+          ARGS="--symbols ${{ github.event.inputs.symbols }} --days ${{ github.event.inputs.days }} --tf ${{ github.event.inputs.tf }} --sl ${{ github.event.inputs.sl }} --tp ${{ github.event.inputs.tp }} --fee ${{ github.event.inputs.fee }} --slip ${{ github.event.inputs.slip }}"
+          if [ "${{ github.event.inputs.grid }}" = "true" ]; then ARGS="$ARGS --grid"; fi
+          python backtest.py $ARGS
       - name: Show summary on run page
         if: always()
         run: |
@@ -40,10 +61,12 @@ jobs:
           path: |
             trades.csv
             summary.txt
+            grid.csv
       - name: Save results in repo
         run: |
           mkdir -p results
           cp trades.csv summary.txt results/
+          cp grid.csv results/ 2>/dev/null || true
           git config user.name "github-actions"
           git config user.email "github-actions@users.noreply.github.com"
           git add results
