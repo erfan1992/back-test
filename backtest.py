@@ -1,19 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-بک‌تست استراتژی ایچیموکو + RSI + ATR (همان منطق signal_bot.py)
+بک‌تست استراتژی ایچیموکو + RSI + ATR (منطق signal_bot.py) با قابلیت تست پارامترها
 
-نصب:   pip install pandas numpy requests
-اجرا:
-    python backtest.py --symbols BTCUSDT ETHUSDT SOLUSDT --days 730
-    python backtest.py --csv-dir ./data            (فایل‌های SYMBOL.csv با ستون‌های time,open,high,low,close,volume)
-گزینه‌ها:
-    --fee 0.001       کارمزد هر طرف معامله (۰٫۱٪)
-    --slip 0.0005     اسلیپیج هر طرف (۰٫۰۵٪)
-    --risk 0.01       ریسک هر معامله از سرمایه (برای منحنی سرمایه)
-    --max-hold 100    حداکثر تعداد کندل نگهداری (بعدش خروج با close)
-    --split 0.7       نسبت بازه‌ی آموزش به آزمایش (بر اساس زمان ورود)
-خروجی: آمار در ترمینال + فایل trades.csv
-خلاصه در summary.txt هم ذخیره می‌شود (تلگرام فقط اگر توکن تنظیم باشد، اختیاری).
+مثال:
+    python backtest.py --symbols BTCUSDT ETHUSDT --days 730
+    python backtest.py --sl 1.5 --tp 3 --tf 240
+    python backtest.py --tf D --days 1500            (کندل روزانه)
+    python backtest.py --grid                        (امتحان همه‌ی ترکیب‌های SL/TP)
+    python backtest.py --csv-dir ./data              (فایل‌های SYMBOL.csv)
+
+خروجی: summary.txt ، trades.csv ، و در حالت grid فایل grid.csv
 """
 import argparse
 import glob
@@ -25,6 +21,10 @@ import numpy as np
 import pandas as pd
 import requests
 
+NOBITEX_BASE = "https://apiv2.nobitex.ir"
+TENKAN, KIJUN, SENKOU_B = 9, 26, 52
+RSI_PERIOD, RSI_BUY, RSI_SELL = 14, 50, 50
+ATR_PERIOD = 14
 
 LOG = []
 
@@ -35,49 +35,24 @@ def log(*a):
     LOG.append(line)
 
 
-def send_telegram():
-    """خلاصه و فایل trades.csv را به تلگرام می‌فرستد (اگر توکن تنظیم شده باشد)."""
-    with open("summary.txt", "w", encoding="utf-8") as f:
-        f.write("\n".join(LOG))
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat = os.environ.get("TELEGRAM_CHAT_ID")
-    if not token or not chat:
-        return
-    text = "\n".join(LOG)[-3900:]
-    base = f"https://api.telegram.org/bot{token}"
-    requests.post(f"{base}/sendMessage", data={"chat_id": chat, "text": text}, timeout=30)
-    if os.path.exists("trades.csv"):
-        with open("trades.csv", "rb") as f:
-            requests.post(f"{base}/sendDocument", data={"chat_id": chat},
-                          files={"document": f}, timeout=60)
-
-
-NOBITEX_BASE = "https://apiv2.nobitex.ir"
-TF_MIN = 240
-TENKAN, KIJUN, SENKOU_B = 9, 26, 52
-RSI_PERIOD, RSI_BUY, RSI_SELL = 14, 50, 50
-ATR_PERIOD, TP_MULT, SL_MULT = 14, 2.0, 1.0
-
-
 # ---------- دریافت داده ----------
-def fetch_history(symbol, days):
-    """کندل‌های ۴ ساعته را تکه‌تکه (۵۰۰ تایی) از نوبیتکس می‌گیرد."""
+def fetch_history(symbol, days, tf_res, tf_min):
     end = int(datetime.now(timezone.utc).timestamp())
     start = end - days * 86400
-    step = 500 * TF_MIN * 60
+    step = 500 * tf_min * 60
     frames, cur = [], start
     while cur < end:
         to = min(cur + step, end)
         try:
             r = requests.get(
                 f"{NOBITEX_BASE}/market/udf/history",
-                params={"symbol": symbol, "resolution": str(TF_MIN), "from": cur, "to": to},
+                params={"symbol": symbol, "resolution": tf_res, "from": cur, "to": to},
                 headers={"User-Agent": "Backtest/1.0"},
                 timeout=30,
             )
             d = r.json() if r.status_code == 200 else {}
         except Exception as e:
-            log(f"  [خطا] {symbol}: {e}")
+            print(f"  [خطا] {symbol}: {e}")
             d = {}
         if d.get("s") == "ok":
             frames.append(pd.DataFrame({
@@ -99,8 +74,7 @@ def load_csv(path):
     tcol = "time" if "time" in df.columns else df.columns[0]
     t = df[tcol]
     if pd.api.types.is_numeric_dtype(t):
-        unit = "ms" if t.iloc[0] > 1e11 else "s"
-        df[tcol] = pd.to_datetime(t, unit=unit)
+        df[tcol] = pd.to_datetime(t, unit="ms" if t.iloc[0] > 1e11 else "s")
     else:
         df[tcol] = pd.to_datetime(t)
     if "volume" not in df.columns:
@@ -135,10 +109,10 @@ def add_indicators(df):
 
 
 # ---------- شبیه‌سازی ----------
-def simulate(df, symbol, fee, slip, max_hold):
-    o = df.to_dict("list")
+def simulate(df, symbol, tp_mult, sl_mult, fee, slip, max_hold):
     idx = df.index
-    sig, close, high, low, atr = (np.asarray(o[k]) for k in ("sig", "close", "high", "low", "atr"))
+    sig = df["sig"].to_numpy()
+    close, high, low, atr = (df[k].to_numpy() for k in ("close", "high", "low", "atr"))
     n = len(df)
     trades, busy_until = [], -1
     for i in range(1, n - 1):
@@ -146,10 +120,11 @@ def simulate(df, symbol, fee, slip, max_hold):
             continue  # فقط سیگنال تازه
         d = int(sig[i])
         entry = close[i]
-        tp = entry + d * TP_MULT * atr[i]
-        sl = entry - d * SL_MULT * atr[i]
-        exit_px, reason, j_exit = close[min(i + max_hold, n - 1)], "time", min(i + max_hold, n - 1)
-        for j in range(i + 1, min(i + max_hold, n - 1) + 1):
+        tp = entry + d * tp_mult * atr[i]
+        sl = entry - d * sl_mult * atr[i]
+        last = min(i + max_hold, n - 1)
+        exit_px, reason, j_exit = close[last], "time", last
+        for j in range(i + 1, last + 1):
             hit_sl = low[j] <= sl if d == 1 else high[j] >= sl
             hit_tp = high[j] >= tp if d == 1 else low[j] <= tp
             if hit_sl:  # اگر هر دو در یک کندل لمس شد، محافظه‌کارانه SL
@@ -158,86 +133,147 @@ def simulate(df, symbol, fee, slip, max_hold):
             if hit_tp:
                 exit_px, reason, j_exit = tp, "TP", j
                 break
-        gross = d * (exit_px / entry - 1)
-        net = gross - 2 * (fee + slip)
-        sl_pct = SL_MULT * atr[i] / entry
+        net = d * (exit_px / entry - 1) - 2 * (fee + slip)
         trades.append({
             "symbol": symbol, "side": "BUY" if d == 1 else "SELL",
             "entry_time": idx[i], "exit_time": idx[j_exit],
             "entry": entry, "exit": exit_px, "reason": reason,
-            "net_pct": net * 100, "R": net / sl_pct,
+            "net_pct": net * 100, "R": net / (sl_mult * atr[i] / entry),
         })
         busy_until = j_exit
     return trades
 
 
 # ---------- آمار ----------
-def stats(t, risk, label):
-    if t.empty:
-        log(f"\n[{label}] معامله‌ای نبود.")
-        return
+def metrics(t, risk):
+    if t is None or len(t) == 0:
+        return dict(n=0, win=np.nan, avgR=np.nan, pf=np.nan, ret=np.nan, dd=np.nan)
     t = t.sort_values("exit_time")
     wins, losses = t[t.R > 0], t[t.R <= 0]
-    pf = wins.R.sum() / abs(losses.R.sum()) if len(losses) and losses.R.sum() != 0 else float("inf")
+    gl = abs(losses.R.sum())
+    pf = wins.R.sum() / gl if gl > 0 else np.inf
     eq = (1 + risk * t.R).cumprod()
-    dd = (eq / eq.cummax() - 1).min()
+    return dict(n=len(t), win=len(wins) / len(t) * 100, avgR=t.R.mean(), pf=pf,
+                ret=(eq.iloc[-1] - 1) * 100, dd=(eq / eq.cummax() - 1).min() * 100)
+
+
+def print_block(t, risk, label):
+    m = metrics(t, risk)
     log(f"\n===== {label} =====")
-    log(f"تعداد معاملات      : {len(t)}")
-    log(f"Win rate           : {len(wins) / len(t) * 100:.1f}%")
-    log(f"میانگین R (خالص)   : {t.R.mean():.3f}")
-    log(f"Profit factor      : {pf:.2f}")
-    log(f"بازده کل (ریسک {risk*100:.1f}%): {(eq.iloc[-1] - 1) * 100:.1f}%")
-    log(f"Max drawdown       : {dd * 100:.1f}%")
+    if m["n"] == 0:
+        log("معامله‌ای نبود.")
+        return
+    log(f"تعداد معاملات      : {m['n']}")
+    log(f"Win rate           : {m['win']:.1f}%")
+    log(f"میانگین R (خالص)   : {m['avgR']:.3f}")
+    log(f"Profit factor      : {m['pf']:.2f}")
+    log(f"بازده کل (ریسک {risk*100:.1f}%): {m['ret']:.1f}%")
+    log(f"Max drawdown       : {m['dd']:.1f}%")
     log(f"خروج‌ها            : {t.reason.value_counts().to_dict()}")
+
+
+def save_summary():
+    with open("summary.txt", "w", encoding="utf-8") as f:
+        f.write("\n".join(LOG))
+
+
+def run_combo(data, tp, sl, a):
+    out = []
+    for s, df in data.items():
+        out += simulate(df, s, tp, sl, a.fee, a.slip, a.max_hold)
+    return pd.DataFrame(out)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--symbols", nargs="*", default=["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT"])
     ap.add_argument("--days", type=int, default=730)
+    ap.add_argument("--tf", default="240", help="240 (4h) / 60 / D (روزانه)")
     ap.add_argument("--csv-dir")
+    ap.add_argument("--tp", type=float, default=2.0, help="ضریب ATR برای حد سود")
+    ap.add_argument("--sl", type=float, default=1.0, help="ضریب ATR برای حد ضرر")
     ap.add_argument("--fee", type=float, default=0.001)
     ap.add_argument("--slip", type=float, default=0.0005)
     ap.add_argument("--risk", type=float, default=0.01)
     ap.add_argument("--max-hold", type=int, default=100)
     ap.add_argument("--split", type=float, default=0.7)
+    ap.add_argument("--grid", action="store_true", help="امتحان ترکیب‌های مختلف SL/TP")
     a = ap.parse_args()
 
-    data = {}
+    tf_res = "D" if a.tf.upper() in ("D", "1D") else str(int(a.tf))
+    tf_min = 1440 if tf_res == "D" else int(tf_res)
+
+    raw = {}
     if a.csv_dir:
         for p in glob.glob(os.path.join(a.csv_dir, "*.csv")):
-            data[os.path.splitext(os.path.basename(p))[0].upper()] = load_csv(p)
+            raw[os.path.splitext(os.path.basename(p))[0].upper()] = load_csv(p)
     else:
         for s in a.symbols:
-            log(f"دریافت {s} ...")
-            df = fetch_history(s, a.days)
+            print(f"دریافت {s} ...")
+            df = fetch_history(s, a.days, tf_res, tf_min)
             if df is not None:
-                data[s] = df
+                raw[s] = df
 
-    all_trades = []
-    for s, df in data.items():
+    data = {}
+    for s, df in raw.items():
         if len(df) < 120:
             log(f"{s}: داده کافی نیست ({len(df)} کندل)")
             continue
-        tr = simulate(add_indicators(df.copy()), s, a.fee, a.slip, a.max_hold)
-        log(f"{s}: {len(df)} کندل، {len(tr)} معامله")
-        all_trades += tr
-
-    if not all_trades:
-        log("هیچ معامله‌ای ساخته نشد.")
-        send_telegram()
+        data[s] = add_indicators(df.copy())
+        log(f"{s}: {len(df)} کندل")
+    if not data:
+        log("داده‌ای دریافت نشد.")
+        save_summary()
         return
-    t = pd.DataFrame(all_trades).sort_values("entry_time")
-    t.to_csv("trades.csv", index=False)
 
-    stats(t, a.risk, "کل داده")
-    cut = t.entry_time.quantile(a.split)
-    stats(t[t.entry_time <= cut], a.risk, f"آموزش (تا {cut:%Y-%m-%d})")
-    stats(t[t.entry_time > cut], a.risk, "آزمایش (خارج از نمونه)")
-    log("\nنتیجه به ازای هر ارز (میانگین R):")
+    t0 = min(d.index[0] for d in data.values())
+    t1 = max(d.index[-1] for d in data.values())
+    cut = t0 + (t1 - t0) * a.split
+    log(f"تایم‌فریم: {tf_res} | کارمزد هر طرف: {a.fee*100:.2f}% | اسلیپیج: {a.slip*100:.2f}%")
+    log(f"آموزش تا {cut:%Y-%m-%d} | آزمایش (خارج از نمونه) بعد از آن")
+
+    # ----- اجرای پارامتر اصلی -----
+    t = run_combo(data, a.tp, a.sl, a)
+    if t.empty:
+        log("هیچ معامله‌ای ساخته نشد.")
+        save_summary()
+        return
+    t = t.sort_values("entry_time")
+    t.to_csv("trades.csv", index=False)
+    log(f"\n######## SL={a.sl} ATR | TP={a.tp} ATR ########")
+    print_block(t, a.risk, "کل داده")
+    print_block(t[t.entry_time <= cut], a.risk, "آموزش")
+    print_block(t[t.entry_time > cut], a.risk, "آزمایش (خارج از نمونه)")
+    log("\nمیانگین R به ازای هر ارز:")
     log(t.groupby("symbol").R.agg(["count", "mean"]).round(3).to_string())
-    log("\nلیست کامل معاملات در trades.csv ذخیره شد.")
-    send_telegram()
+
+    # ----- جستجوی پارامتر -----
+    if a.grid:
+        rows = []
+        for sl in (1.0, 1.5, 2.0, 3.0):
+            for tp in (2.0, 3.0, 4.0, 6.0):
+                g = run_combo(data, tp, sl, a)
+                if g.empty:
+                    continue
+                m_all = metrics(g, a.risk)
+                m_is = metrics(g[g.entry_time <= cut], a.risk)
+                m_os = metrics(g[g.entry_time > cut], a.risk)
+                rows.append(dict(
+                    SL=sl, TP=tp, n=m_all["n"], win=round(m_all["win"], 1),
+                    R_all=round(m_all["avgR"], 3), PF_all=round(m_all["pf"], 2),
+                    R_is=round(m_is["avgR"], 3), R_oos=round(m_os["avgR"], 3),
+                    PF_oos=round(m_os["pf"], 2), ret_oos=round(m_os["ret"], 1),
+                    dd_oos=round(m_os["dd"], 1)))
+        gdf = pd.DataFrame(rows).sort_values("R_oos", ascending=False)
+        gdf.to_csv("grid.csv", index=False)
+        log("\n######## جدول ترکیب‌های SL/TP (مرتب‌شده بر اساس R خارج از نمونه) ########")
+        log("R_is = میانگین R آموزش | R_oos = میانگین R آزمایش | PF_oos = profit factor آزمایش")
+        log(gdf.to_string(index=False))
+        good = gdf[(gdf.R_is > 0) & (gdf.R_oos > 0)]
+        log(f"\nترکیب‌هایی که هم آموزش و هم آزمایش مثبت‌ان: {len(good)} از {len(gdf)}")
+        log("هشدار: هر چه ترکیب بیشتری امتحان کنی، شانس پیدا کردن یک نتیجه‌ی خوشبینانه‌ی اتفاقی بیشتره.")
+
+    save_summary()
 
 
 if __name__ == "__main__":
