@@ -19,8 +19,24 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 
-BOT_MODULE = sys.argv[1] if len(sys.argv) > 1 else "smart_radar"
-ONLY = sys.argv[2].split(",") if len(sys.argv) > 2 else None
+def find_bot_module():
+    """Find the .py file in this folder that holds the bot (has confirmed_pivots)."""
+    from pathlib import Path
+    here = Path(__file__).resolve().parent
+    for f in sorted(here.glob("*.py")):
+        if f.name == Path(__file__).name:
+            continue
+        try:
+            if "def confirmed_pivots" in f.read_text(encoding="utf-8"):
+                return f.stem
+        except Exception:
+            pass
+    raise SystemExit("Bot file not found next to backtest.py")
+
+
+_arg1 = sys.argv[1].strip() if len(sys.argv) > 1 else ""
+BOT_MODULE = _arg1 if _arg1 and _arg1 != "auto" else find_bot_module()
+ONLY = ([s.strip() for s in sys.argv[2].split(",") if s.strip()] or None) if len(sys.argv) > 2 else None
 
 RR = 2.0
 SL_MODE = "pivot"        # "pivot" = confirming swing pivot, "atr" = ATR based
