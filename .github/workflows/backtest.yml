@@ -3,86 +3,47 @@ name: Backtest
 on:
   workflow_dispatch:
     inputs:
-      strategy:
-        description: "compare / ichimoku / ichimoku_ema / donchian / pullback"
-        default: "compare"
+      bot_module:
+        description: "Bot file name without .py (e.g. smart_radar)"
+        required: true
+        default: "smart_radar"
       symbols:
-        description: "Symbols (space separated)"
-        default: "BTCUSDT ETHUSDT SOLUSDT XRPUSDT DOGEUSDT"
-      days:
-        description: "History length in days"
-        default: "730"
-      tf:
-        description: "Timeframe: 60, 240 or D"
-        default: "240"
-      sl:
-        description: "Stop loss x ATR (empty = strategy default)"
+        description: "Comma separated symbols (empty = all). e.g. XAUUSD,EURUSD"
+        required: false
         default: ""
-      tp:
-        description: "Take profit x ATR (empty = strategy default)"
-        default: ""
-      fee:
-        description: "Fee per side (0.001 = 0.1%)"
-        default: "0.001"
-      slip:
-        description: "Slippage per side"
-        default: "0.0005"
-      grid:
-        description: "Try SL/TP combos for a single strategy (true/false)"
-        default: "false"
-
-permissions:
-  contents: write
 
 jobs:
   backtest:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      STRATEGY: ${{ github.event.inputs.strategy }}
-      SYMBOLS: ${{ github.event.inputs.symbols }}
-      DAYS: ${{ github.event.inputs.days }}
-      TF: ${{ github.event.inputs.tf }}
-      SL: ${{ github.event.inputs.sl }}
-      TP: ${{ github.event.inputs.tp }}
-      FEE: ${{ github.event.inputs.fee }}
-      SLIP: ${{ github.event.inputs.slip }}
-      GRID: ${{ github.event.inputs.grid }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install pandas numpy requests
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install yfinance pandas numpy matplotlib requests
+
       - name: Run backtest
+        env:
+          BOT_MODULE: ${{ github.event.inputs.bot_module }}
+          SYMBOLS: ${{ github.event.inputs.symbols }}
         run: |
-          ARGS="--strategy $STRATEGY --symbols $SYMBOLS --days $DAYS --tf $TF --fee $FEE --slip $SLIP"
-          if [ -n "$SL" ]; then ARGS="$ARGS --sl $SL"; fi
-          if [ -n "$TP" ]; then ARGS="$ARGS --tp $TP"; fi
-          if [ "$GRID" = "true" ]; then ARGS="$ARGS --grid"; fi
-          python backtest.py $ARGS
-      - name: Show summary on run page
-        if: always()
-        run: |
-          if [ -f summary.txt ]; then
-            echo '```' >> $GITHUB_STEP_SUMMARY
-            cat summary.txt >> $GITHUB_STEP_SUMMARY
-            echo '```' >> $GITHUB_STEP_SUMMARY
-          fi
-      - name: Download link (Artifacts)
+          python backtest.py "$BOT_MODULE" $SYMBOLS 2>&1 | tee backtest_output.txt
+          {
+            echo '### Backtest result'
+            echo '```'
+            sed -n '/=== Overall/,$p' backtest_output.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
         uses: actions/upload-artifact@v4
         with:
           name: backtest-results
           path: |
-            *.csv
-            summary.txt
-      - name: Save results in repo
-        run: |
-          mkdir -p results
-          cp summary.txt results/
-          cp *.csv results/ 2>/dev/null || true
-          git config user.name "github-actions"
-          git config user.email "github-actions@users.noreply.github.com"
-          git add results
-          git commit -m "backtest results" || exit 0
-          git push
+            trades.csv
+            backtest_output.txt
