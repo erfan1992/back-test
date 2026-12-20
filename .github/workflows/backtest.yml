@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       bot_module:
-        description: "Bot file name without .py (e.g. smart_radar)"
-        required: true
-        default: "smart_radar"
-      symbols:
-        description: "Comma separated symbols (empty = all). e.g. XAUUSD,EURUSD"
+        description: "Bot file name without .py (auto = detect automatically)"
         required: false
-        default: ""
+        default: "auto"
+      symbols:
+        description: "Comma separated symbols (empty = all). e.g. BTCUSD,ETHUSD"
+        required: false
+        default: "BTCUSD"
 
 jobs:
   backtest:
@@ -32,7 +32,7 @@ jobs:
           BOT_MODULE: ${{ github.event.inputs.bot_module }}
           SYMBOLS: ${{ github.event.inputs.symbols }}
         run: |
-          python backtest.py "$BOT_MODULE" $SYMBOLS 2>&1 | tee backtest_output.txt
+          python backtest.py "$BOT_MODULE" "$SYMBOLS" 2>&1 | tee backtest_output.txt
           {
             echo '### Backtest result'
             echo '```'
